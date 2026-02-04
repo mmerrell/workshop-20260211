@@ -25,8 +25,7 @@ var transactions = new List<Transaction>();
 var failureRate = double.Parse(Environment.GetEnvironmentVariable("FAILURE_RATE") ?? "0.3");
 var random = new Random();
 
-Console.WriteLine($"""
-
+Console.WriteLine($@"
 ╔══════════════════════════════════════════════════════════════╗
 ║           🎰 FLAKY WALLET SERVICE 🎰                         ║
 ║                                                              ║
@@ -40,8 +39,7 @@ Console.WriteLine($"""
 ║    POST /accounts/{{id}}/debit   - Remove money (can fail!)   ║
 ║    POST /reset                 - Clear all data              ║
 ╚══════════════════════════════════════════════════════════════╝
-
-""");
+");
 
 // Health check
 app.MapGet("/health", () => Results.Ok(new { status = "healthy", failure_rate = failureRate }));
