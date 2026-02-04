@@ -5,6 +5,15 @@ namespace PharmacyWorkflow;
 
 public class OrderActivities
 {
+    private readonly PharmacyService _service;
+
+    public OrderActivities() : this(new PharmacyService(0.3)) { }
+
+    public OrderActivities(PharmacyService service)
+    {
+        _service = service;
+    }
+
     public static readonly ActivityOptions DefaultOptions = new()
     {
         StartToCloseTimeout = TimeSpan.FromSeconds(30),
@@ -42,50 +51,74 @@ public class OrderActivities
     public async Task<bool> LockOrderAsync(string orderId)
     {
         Console.WriteLine($"[Activity] Locking order {orderId}");
-        // TODO: Implement real locking
-        await Task.CompletedTask;
-        return true;
+        var locked = Database.TryLock(orderId);
+        if (locked)
+        {
+            Database.SetStatus(orderId, "locked");
+            Console.WriteLine($"[Activity] Order {orderId} locked");
+        }
+        else
+        {
+            Console.WriteLine($"[Activity] Order {orderId} already locked!");
+        }
+        return locked;
     }
 
     [Activity]
     public async Task<bool> ValidateOrderAsync(string orderId)
     {
         Console.WriteLine($"[Activity] Validating order {orderId}");
-        // TODO: Implement real validation
-        await Task.CompletedTask;
-        return true;
+        // Get order from claim check storage (simplified - use orderId as proxy)
+        var order = new Order(orderId, "Patient", "Drug", 100m);
+        var valid = await _service.ValidateOrderAsync(order);
+        Database.SetStatus(orderId, valid ? "validated" : "invalid");
+        Console.WriteLine($"[Activity] Order {orderId} validation: {(valid ? "PASSED" : "FAILED")}");
+        return valid;
     }
 
     [Activity]
     public async Task<bool> RequestApprovalAsync(string orderId)
     {
         Console.WriteLine($"[Activity] Requesting approval for {orderId}");
-        // TODO: Implement HITL approval
-        await Task.CompletedTask;
-        return true;
+        Database.SetStatus(orderId, "pending_approval");
+
+        // Simulate human approval (auto-approve for demo)
+        await Task.Delay(500);
+        var approved = true;
+
+        Database.SetApproval(orderId, approved);
+        Database.SetStatus(orderId, approved ? "approved" : "rejected");
+        Console.WriteLine($"[Activity] Order {orderId} approval: {(approved ? "APPROVED" : "REJECTED")}");
+        return approved;
     }
 
     [Activity]
     public async Task FulfillOrderAsync(string orderId)
     {
         Console.WriteLine($"[Activity] Fulfilling order {orderId}");
-        // TODO: Implement real fulfillment
-        await Task.CompletedTask;
+        var order = new Order(orderId, "Patient", "Drug", 100m);
+        await _service.FulfillOrderAsync(order);
+        Database.SetStatus(orderId, "fulfilled");
+        Console.WriteLine($"[Activity] Order {orderId} fulfilled");
     }
 
     [Activity]
     public async Task RefundOrderAsync(string orderId)
     {
-        Console.WriteLine($"[Activity] Refunding order {orderId}");
-        // TODO: Implement compensation
-        await Task.CompletedTask;
+        Console.WriteLine($"[Activity] Refunding order {orderId} (compensation)");
+        var order = new Order(orderId, "Patient", "Drug", 100m);
+        await _service.RefundOrderAsync(order);
+        Database.SetStatus(orderId, "refunded");
+        Console.WriteLine($"[Activity] Order {orderId} refunded");
     }
 
     [Activity]
     public async Task UnlockOrderAsync(string orderId, string finalStatus)
     {
         Console.WriteLine($"[Activity] Unlocking order {orderId} with status {finalStatus}");
-        // TODO: Implement real unlocking
+        Database.Unlock(orderId);
+        Database.SetStatus(orderId, finalStatus);
+        Console.WriteLine($"[Activity] Order {orderId} unlocked");
         await Task.CompletedTask;
     }
 }
