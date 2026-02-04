@@ -1,9 +1,8 @@
+using Temporalio.Client;
+using Temporalio.Worker;
 using PharmacyWorkflow;
 
-Console.WriteLine("=== Pharmacy Order Processor (Naive) ===\n");
-
-var service = new PharmacyService(failureRate: 0.3);
-var processor = new NaiveProcessor(service);
+Console.WriteLine("=== Pharmacy Order Processor (Temporal) ===\n");
 
 var order = new Order(
     OrderId: $"ORD-{DateTime.Now:HHmmss}",
@@ -20,17 +19,26 @@ Console.WriteLine($"  Amount: ${order.Amount}");
 Console.WriteLine($"  Requires Approval: {order.RequiresApproval}");
 Console.WriteLine();
 
-try
+// Connect to Temporal
+var client = await TemporalClient.ConnectAsync(new("localhost:7233"));
+Console.WriteLine("Connected to Temporal\n");
+
+// Create and run worker
+using var worker = new TemporalWorker(
+    client,
+    new TemporalWorkerOptions("pharmacy-queue")
+        .AddActivity(new OrderActivities())
+        .AddWorkflow<OrderWorkflow>());
+
+await worker.ExecuteAsync(async () =>
 {
-    var result = await processor.ProcessOrderAsync(order);
+    var result = await client.ExecuteWorkflowAsync(
+        (OrderWorkflow wf) => wf.RunAsync(order),
+        new(id: order.OrderId, taskQueue: "pharmacy-queue"));
+
     Console.WriteLine($"\nResult: {result.Status}");
     if (result.Error != null)
         Console.WriteLine($"Error: {result.Error}");
-}
-catch (Exception ex)
-{
-    Console.WriteLine($"\n❌ CRASH: {ex.Message}");
-    Console.WriteLine("The order may be left in a locked state!");
-}
+});
 
 Database.ShowState();
