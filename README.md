@@ -1,302 +1,285 @@
-# Pharmacy Fulfillment Workflow
+# Pharmacy Failed Claims Workflow
 
-A demonstration of how [Temporal](https://temporal.io) dramatically simplifies building reliable, distributed workflows.
+A hands-on demonstration of how **Temporal** eliminates infrastructure complexity when building reliable, distributed workflows.
 
-This repository contains **two implementations** of the same pharmacy prescription fulfillment workflow:
+This repository contains **two implementations** of the same pharmacy **failed claims** workflow, based on real code from Humana's Temporal implementation by Anupam Sharma.
 
-| Branch | Approach | Infrastructure Code |
-|--------|----------|---------------------|
-| `pre-temporal` | Manual state management | ~850 lines |
-| `main` | Temporal workflow | ~300 lines |
+## The Real-World Problem: Failed Claims
 
-## The Workflow
+In pharmacy operations, sometimes prescriptions can't be filled immediately:
+- Refill requested too soon
+- Insurance denies coverage  
+- Patient address not verified
+- Cold-pack items (insulin) need special handling
+- Controlled substances need approvals
 
-Both implementations handle the same business process:
+These **failed claims** need manual review and remediation. Today, pharmacists spend hours every day processing these manually.
 
+## Two Approaches
+
+### Pre-Temporal Branch: Manual State Management (~150 lines of infrastructure)
+
+**What you must build yourself:**
 ```
-┌─────────────────┐     ┌──────────────────────┐     ┌──────────────┐     ┌─────────────────┐
-│  Verify Order   │────▶│  Load to Pharmacy    │────▶│ Adjudication │────▶│ Notify Customer │
-│                 │     │  System              │     │ (Insurance)  │     │                 │
-└─────────────────┘     └──────────────────────┘     └──────────────┘     └─────────────────┘
-                                   │                        │
-                                   ▼                        ▼
-                        ┌──────────────────┐      ┌─────────────────┐
-                        │ Retry on failure │      │ Rollback if     │
-                        │ (transient)      │      │ non-retryable   │
-                        └──────────────────┘      └─────────────────┘
+Batch Scheduler (every 10 seconds)
+    ↓
+Synchronous Processor (lock → validate → unlock)
+    ├─ Manual lock acquisition (prevent concurrent processing)
+    ├─ Sequential validation checks (address, insurance, inventory, etc.)
+    ├─ Manual state tracking (which step are we on?)
+    ├─ Exception handling in every try/catch
+    ├─ Finally block unlock (but crashes before finally = stuck lock!)
+    └─ No durability (crash = state lost)
 ```
 
-**Requirements:**
-- Each step must complete before the next begins
-- Transient failures (API downtime) should retry with exponential backoff
-- Permanent failures (invalid prescription) should trigger rollback
-- The system must be resilient to crashes and restarts
-- No duplicate side effects (idempotency)
+**Pain points demonstrated:**
+1. **Stuck locks**: If process crashes mid-execution, order lock is never released (stuck until 10-minute timeout)
+2. **No state recovery**: Crash mid-step = restart from beginning, no memory of what was done
+3. **Complex error handling**: Must handle lock failures, activity failures, and cleanup failures separately
+4. **Limited observability**: Console logs only, no workflow history or retry tracking
 
----
+**Run it:**
+```bash
+git checkout pre-temporal
+cd src
+dotnet run
 
-## Without Temporal (`pre-temporal` branch)
+# Watch the batch scheduler process failed claims
+# Try pressing Ctrl+C mid-execution and restart - see what state remains
+```
 
-You must build **all of this yourself**:
+### Main Branch: Temporal Workflow (~80 lines of business logic only)
 
-### 1. State Persistence (~100 lines)
+**What Temporal handles automatically:**
+```
+Batch Scheduler (every 10 seconds)
+    ↓
+Temporal Workflow
+    ├─ Lock Activity (Temporal ensures this completes)
+    ├─ Sequential Check Activities (each retries automatically on failure)
+    ├─ If check fails → Complete workflow (mark for manual review)
+    ├─ Finally Block → Unlock Activity (GUARANTEED to run, even on crash)
+    └─ Workflow Timer + Cancellation Scope (clean timeout handling)
+        Crash anywhere? Restart worker → Workflow resumes exactly where it paused
+```
+
+**What you get for free:**
+1. **Durable locking**: Crash mid-process? Lock still releases when workflow resumes
+2. **State recovery**: Restart worker → Workflow resumes at exact step, no data loss
+3. **Built-in retries**: Activities retry with exponential backoff, no manual code needed
+4. **Full observability**: Temporal UI shows workflow history, activity attempts, exact failure point
+5. **Cleaner code**: Try/catch/finally works idiomatic to your language, no special infrastructure
+
+**Run it:**
+```bash
+git checkout main
+temporal server start-dev  # In another terminal
+
+cd src
+dotnet run
+
+# Watch failed claims being processed
+# Check http://localhost:8233 for Temporal UI
+# See workflow execution history, activity retries, everything
+```
+
+## Comparing the Code
+
+### Pre-Temporal: Manual Lock/Unlock
 ```csharp
-// WorkflowState.cs - Track everything manually
-public class WorkflowState
+public async Task ProcessFailedClaimAsync(string orderId, string reason)
 {
-    public string WorkflowId { get; set; }
-    public WorkflowStatus Status { get; set; }
-    public WorkflowStep CurrentStep { get; set; }
-    public int RetryCount { get; set; }
-    public DateTime? NextRetryTime { get; set; }
-    public DateTime? LockedUntil { get; set; }  // For distributed locking
-    public string? LockedBy { get; set; }
-    public HashSet<WorkflowStep> CompletedSteps { get; set; }  // For idempotency
-    // ... 20+ more fields
-}
-```
-
-### 2. Database Repository (~250 lines)
-```csharp
-// WorkflowRepository.cs - Distributed locking, idempotency tracking
-public async Task<WorkflowState?> TryAcquireAndGetNextWorkflowAsync(TimeSpan lockDuration)
-{
-    // BEGIN TRANSACTION
-    // SELECT workflow WHERE status = 'pending' AND lock_expired
-    // UPDATE SET locked_until = now + duration, locked_by = this_worker
-    // COMMIT
-    // Handle race conditions...
-}
-
-public async Task<T?> GetIdempotentResultAsync<T>(string key, string operation)
-{
-    // Check if we already did this operation
-    // Return cached result to prevent duplicates
-}
-```
-
-### 3. State Machine & Orchestration (~250 lines)
-```csharp
-// WorkflowOrchestrator.cs - Manual state machine
-public async Task<bool> ProcessWorkflowAsync(WorkflowState state)
-{
-    switch (state.CurrentStep)
+    var workflowId = $"manual-{orderId}-{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}";
+    
+    // Must manually acquire lock
+    bool lockAcquired = await _repository.TryLockOrderAsync(workflowId, orderId, TimeSpan.FromMinutes(10));
+    if (!lockAcquired)
     {
-        case WorkflowStep.NotStarted:
-            return await ExecuteStepAsync(state, WorkflowStep.VerifyOrder, ...);
-        case WorkflowStep.VerifyOrder:
-            return await ExecuteStepAsync(state, WorkflowStep.LoadToPharmacySystem, ...);
-        // ... handle each step, errors, retries, rollback
+        _logger.LogWarning("Could not acquire lock - already locked");
+        return;
+    }
+
+    try
+    {
+        // Run checks in a loop
+        for (int step = 1; step <= 10; step++)
+        {
+            await _repository.UpdateStepAsync(workflowId, step);
+            var result = RunCheck(step);
+            if (!result.Passed) break;  // Stop if check fails
+        }
+    }
+    catch (Exception ex)
+    {
+        // If crash before finally block... lock is stuck!
+        await _repository.MarkFailedAsync(workflowId, ex.Message);
+        throw;
+    }
+    finally
+    {
+        // Must manually unlock
+        await _repository.UnlockOrderAsync(workflowId);
     }
 }
-
-private async Task<bool> HandleTransientErrorAsync(WorkflowState state, Exception ex)
-{
-    state.RetryCount++;
-    if (state.RetryCount >= state.MaxRetries)
-    {
-        // Initiate rollback
-    }
-    // Calculate exponential backoff
-    var delay = initialInterval * Math.Pow(backoffCoefficient, retryCount);
-    state.NextRetryTime = DateTime.UtcNow.Add(delay);
-    // Persist state, release lock, wait for retry...
-}
 ```
 
-### 4. Background Worker (~130 lines)
-```csharp
-// Program.cs - Poll database for work
-while (!cancellationToken.IsCancellationRequested)
-{
-    var workflow = await repository.TryAcquireAndGetNextWorkflowAsync(lockDuration);
-    if (workflow != null)
-    {
-        await orchestrator.ProcessWorkflowAsync(workflow);
-    }
-    await Task.Delay(pollInterval);  // Polling = latency + wasted resources
-}
-```
-
-### 5. Custom Exception Types
-```csharp
-// Distinguish retryable vs non-retryable errors
-public class TransientException : Exception { }      // Retry
-public class NonRetryableException : Exception { }   // Rollback
-```
-
-**Total: ~850 lines of infrastructure code** that has nothing to do with your business logic.
-
----
-
-## With Temporal (`main` branch)
-
-### The Entire Workflow (~60 lines)
+### Temporal: Declarative, Crash-Safe
 ```csharp
 [Workflow]
-public class PharmacyFulfillmentWorkflow
+public class FailedClaimsWorkflow
 {
     [WorkflowRun]
-    public async Task<PrescriptionOutput> FulfillPrescriptionAsync(PrescriptionInput input)
+    public async Task<WorkflowResult> ProcessFailedClaimAsync(FailedClaimInput input)
     {
-        // Verify Order
-        await Workflow.ExecuteActivityAsync(
-            (PharmacyFulfillmentActivities act) => act.VerifyOrderAsync(input),
-            options);
-
-        // Load to Pharmacy System
-        await Workflow.ExecuteActivityAsync(
-            (PharmacyFulfillmentActivities act) => act.LoadPrescriptionToPharmacySystemAsync(...),
-            options);
-
-        // Adjudication
-        var response = await Workflow.ExecuteActivityAsync(
-            (PharmacyFulfillmentActivities act) => act.AdjudicationAsync(...),
-            options);
-
-        // Notify Customer
-        await Workflow.ExecuteActivityAsync(
-            (PharmacyFulfillmentActivities act) => act.NotifyCustomerAsync(input),
-            options);
-
-        return new PrescriptionOutput(response, "READY_FOR_PICKUP", input.PharmacyId);
-    }
-}
-```
-
-### Activities (~50 lines)
-```csharp
-public class PharmacyFulfillmentActivities
-{
-    public static readonly ActivityOptions options = new()
-    {
-        StartToCloseTimeout = TimeSpan.FromSeconds(10),
-        RetryPolicy = new()
+        try
         {
-            InitialInterval = TimeSpan.FromSeconds(1),
-            MaximumInterval = TimeSpan.FromSeconds(30),
-            BackoffCoefficient = 2
-        }
-    };
+            // Lock automatically
+            await Workflow.ExecuteActivityAsync(
+                (FailedClaimsActivities a) => a.LockOrderAsync(input.OrderId, input));
 
-    [Activity]
-    public async Task<string> VerifyOrderAsync(PrescriptionInput input)
-    {
-        // Just your business logic - no infrastructure concerns!
-        await CallExternalApiAsync(...);
-        return "SUCCESS";
+            // Run checks sequentially - each activity retries automatically
+            var checks = new[] { 
+                (FailedClaimsCheckStep.VerifyAddress, "Check address"),
+                (FailedClaimsCheckStep.CheckRefill, "Check refill"),
+                // ... etc
+            };
+
+            foreach (var (step, name) in checks)
+            {
+                var result = await Workflow.ExecuteActivityAsync(
+                    (FailedClaimsActivities a) => a.ExecuteCheckAsync(step, input));
+                
+                if (!result.Passed)
+                {
+                    return new WorkflowResult { Success = false, Message = result.Message };
+                }
+            }
+
+            return new WorkflowResult { Success = true };
+        }
+        finally
+        {
+            // Unlock GUARANTEED to run, even on crash
+            // Temporal handles this - if worker crashes before reaching finally,
+            // next worker picks up the workflow and runs finally
+            await Workflow.ExecuteActivityAsync(
+                (FailedClaimsActivities a) => a.UnlockOrderAsync(input.OrderId));
+        }
     }
 }
 ```
 
-### Worker Setup (~30 lines)
-```csharp
-var client = await TemporalClient.ConnectAsync(new("localhost:7233"));
+## Architecture
 
-using var worker = new TemporalWorker(
-    client,
-    new TemporalWorkerOptions("PharmacyFulfillment")
-        .AddAllActivities(new PharmacyFulfillmentActivities())
-        .AddWorkflow<PharmacyFulfillmentWorkflow>());
+Both branches use the same:
+- **SQLite database** for lock tracking and failed claims queue
+- **Validation checks** (address, insurance, refill eligibility, inventory, adjudication)
+- **Batch scheduling** (every 10 seconds, 10 claims per batch)
+- **Lock duration**: 10 minutes (after which claim is released for retry)
 
-await worker.ExecuteAsync(cancellationToken);
+The **only difference**: how you coordinate the steps.
+
+## Project Structure
+
 ```
-
-**Total: ~300 lines**, and it's all business logic.
-
----
-
-## What Temporal Handles Automatically
-
-| Concern | Without Temporal | With Temporal |
-|---------|-----------------|---------------|
-| **State Persistence** | SQLite + custom schema | ✅ Built-in |
-| **Distributed Locking** | Manual implementation | ✅ Built-in |
-| **Retry Logic** | Custom backoff code | ✅ Declarative policy |
-| **Idempotency** | Track completed operations | ✅ Automatic |
-| **Crash Recovery** | Poll + resume from DB | ✅ Automatic |
-| **Rollback/Compensation** | Manual state machine | ✅ Saga pattern support |
-| **Visibility** | Custom query endpoints | ✅ Web UI + queries |
-| **Distributed Tracing** | Manual instrumentation | ✅ Built-in |
-| **Timeouts** | Manual tracking | ✅ Declarative |
-| **Scheduling** | Cron jobs + DB | ✅ Built-in schedules |
-
----
+src/
+├── Program.cs                          # Entry point (different per branch)
+├── WorkflowDatabase.cs                 # SQLite schema initialization
+├── WorkflowRepository.cs               # Lock/unlock DB operations
+├── FailedClaimsValidator.cs            # Validation check logic
+├── FailedClaimsProcessor.cs            # Pre-temporal: sync processor
+├── FailedClaimsWorkflow.cs             # Main: Temporal workflow
+├── FailedClaimsActivities.cs           # Main: Temporal activities
+├── model/
+│   ├── PrescriptionInput.cs            # Prescription data
+│   ├── FailedClaimsCheckStep.cs        # Enum for validation steps
+│   ├── AdjudicationResponse.cs
+│   ├── PrescriptionOutput.cs
+│   └── PrescriptionStatus.cs
+└── bin/, obj/                          # Build artifacts
+```
 
 ## Running the Demo
 
 ### Prerequisites
 - .NET 9.0 SDK
-- For Temporal version: [Temporal CLI](https://docs.temporal.io/cli) or Docker
+- Temporal CLI (for main branch): `brew install temporal-cli`
+- Or: Docker with `temporal/server:latest`
 
-### Pre-Temporal Version
+### Pre-Temporal Branch (Show the Pain)
 ```bash
 git checkout pre-temporal
 cd src
-dotnet run -- --create-sample
+dotnet run
+
+# You'll see:
+# [HH:mm:ss] Initializing database...
+# [HH:mm:ss] Populating failed claims database...
+# [HH:mm:ss] Starting batch scheduler. Processing every 10 seconds...
+# [HH:mm:ss] Processing batch of 5 failed claims
+# [HH:mm:ss] Processing order RX-00001...
+# [HH:mm:ss] Step 1: VerifyAddressExists - PASS
+# ...
+
+# Press Ctrl+C mid-execution
+# Restart and notice:
+# - Order is still locked
+# - Have to wait 10 minutes or manually unlock in DB
+# - No way to know which step failed last
 ```
 
-This will:
-1. Create a SQLite database (`pharmacy_workflow.db`)
-2. Create a sample prescription workflow
-3. Start polling and processing
-
-### Temporal Version
+### Main Branch (Show the Solution)
 ```bash
-# Start Temporal server (in another terminal)
+# Terminal 1: Start Temporal server
 temporal server start-dev
 
-# Run the worker
+# Terminal 2: Run the worker
 git checkout main
 cd src
 dotnet run
+
+# Terminal 3: View workflows
+# Open http://localhost:8233
+# Click through workflow executions, see every step, retry count, exactly what happened
+
+# Press Ctrl+C on terminal 2 mid-execution
+# Restart the worker
+# Watch the workflow resume from EXACT point it paused
+# No stuck locks, no data loss, automatic recovery
 ```
 
-Start a workflow:
-```bash
-temporal workflow start \
-  --task-queue PharmacyFulfillment \
-  --type PharmacyFulfillmentWorkflow \
-  --input '{"prescriptionId":"RX-123","patientId":"P-456","medicationName":"Amoxicillin","quantity":30,"doctorId":"DR-789","pharmacyId":"PHARM-001","insuranceId":"INS-ABC"}'
-```
+## Key Learnings
 
-View in Temporal UI: http://localhost:8233
+| Aspect | Pre-Temporal | Temporal |
+|--------|------|----------|
+| **Code for lock management** | 40+ lines | 1 activity call |
+| **Code for state tracking** | 50+ lines | Built-in |
+| **Code for retries** | 30+ lines | Built-in with policies |
+| **Crash safety** | No (locks can stick) | Yes (finally always runs) |
+| **Observability** | Console logs | Full UI + history |
+| **Error handling** | Everywhere | Idiomatic try/finally |
+| **Deployment complexity** | DB + polling | Temporal server + worker |
 
----
+## For the Workshop
 
-## Scenario Demos
+This codebase is designed for a 3-hour workshop with Humana's RPA team:
 
-Both implementations support failure scenarios via environment variable:
+1. **Hour 1** (30 min context + 30 min concepts):
+   - Intro to failed claims problem
+   - Show pre-temporal branch: point out lock/unlock pain
+   - Intro to Temporal fundamentals
+   - Map RPA concepts → Temporal concepts
 
-```bash
-# Normal execution
-SCENARIO_TYPE=Normal dotnet run
+2. **Hours 2-3** (Hands-on lab):
+   - Starter code: simplified processor (like pre-temporal)
+   - Exercise: Convert to Temporal workflow
+   - Demo failures and recovery
+   - Compare with reference solutions
 
-# Simulate API downtime (triggers retries)
-SCENARIO_TYPE=PharmacyFulfillmentWorkflowAPIDowntime dotnet run
+See `/TEMPORAL_MIGRATION_GUIDE.md` for detailed migration steps and patterns.
 
-# Simulate invalid prescription (triggers rollback)
-SCENARIO_TYPE=PharmacyFulfillmentWorkflowInvalidPrescription dotnet run
-```
-
----
-
-## Key Takeaways
-
-1. **Infrastructure vs Business Logic**: Without Temporal, ~70% of your code is infrastructure. With Temporal, you write only business logic.
-
-2. **Correctness**: The manual implementation has many edge cases (lock expiration, partial failures, race conditions). Temporal handles these correctly by design.
-
-3. **Observability**: Temporal provides a UI showing workflow state, history, and pending activities. The manual version requires custom tooling.
-
-4. **Maintenance**: Every change to retry logic, timeouts, or error handling in the manual version requires careful testing. Temporal's declarative approach is less error-prone.
-
-5. **Scalability**: The polling approach wastes resources and adds latency. Temporal uses efficient event-driven processing.
-
----
-
-## Learn More
+## Further Reading
 
 - [Temporal Documentation](https://docs.temporal.io)
 - [Temporal .NET SDK](https://github.com/temporalio/sdk-dotnet)
-- [Temporal YouTube Channel](https://www.youtube.com/@temporalio)
+- Humana Failed Claims Code Review (September 2025) - Anupam Sharma's real implementation
