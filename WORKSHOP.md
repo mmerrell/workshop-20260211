@@ -1,407 +1,411 @@
-# Temporal Workshop: Failed Claims Validation
+# Temporal Workshop: From Manual Chaos to Durable Workflows
 
-**Duration:** 3 hours
+**Duration:** 3 hours (85 min hands-on + 10 min break + 85 min demo)
 **Audience:** RPA team familiar with workflow orchestration challenges
-**Goal:** Demonstrate how Temporal eliminates infrastructure complexity
+**Goal:** Hands-on Temporal experience + real-world patterns for pharmacy claims
 
 ---
 
-## Prerequisites
+## Agenda
 
-### Attendee Setup
+| Time | Section | Description |
+|------|---------|-------------|
+| 0:00 | **Hands-On: Money Transfer** | Build a Temporal workflow from scratch |
+| 1:25 | **Break** | 10 minutes |
+| 1:35 | **Demo: Failed Claims Workflow** | Walk through production-ready patterns |
+| 3:00 | **Done!** | |
+
+---
+
+## Prerequisites (Before Workshop)
+
+### Everyone Needs:
 ```bash
 # .NET 9 or 10
 dotnet --version
 
-# Temporal CLI (for local dev server)
+# Python 3.8+ (for the flaky service)
+python --version
+
+# Temporal CLI
 brew install temporal  # macOS
 # or: https://docs.temporal.io/cli#install
+```
 
-# Clone the repo
+### Clone the Repo:
+```bash
 git clone <repo-url>
 cd pharmacy-workflow
 ```
 
-### Start Temporal Dev Server
-```bash
-# In a separate terminal - leave running throughout workshop
-temporal server start-dev
-```
+---
 
-Temporal UI: http://localhost:8233
+# PART 1: HANDS-ON EXERCISE (85 min)
+
+## The Scenario
+
+You're building a money transfer system. To transfer $100 from Alice to Bob:
+1. **Debit** Alice's account (-$100)
+2. **Credit** Bob's account (+$100)
+
+**The catch:** The bank API is flaky (fails ~30% of requests).
+
+**The problem:** What if Step 1 succeeds but Step 2 fails? Alice loses $100!
 
 ---
 
-## Part 1: The Problem (30 min)
+## Setup (5 min)
+
+### Terminal 1: Start Temporal
+```bash
+temporal server start-dev
+```
+Leave running. UI: http://localhost:8233
+
+### Terminal 2: Start the Flaky Bank Service
+```bash
+cd hands-on/flaky-service
+pip install -r requirements.txt
+./run.sh
+```
+Leave running on port 5050.
+
+### Terminal 3: Working directory
+```bash
+cd hands-on/exercise-starter
+dotnet run -- --setup   # Create test accounts
+```
+
+---
+
+## Exercise 0: See the Problem (10 min)
+
+Run the "before Temporal" manual approach:
+```bash
+dotnet run -- --manual
+```
+
+Run it 3-4 times until you see failures. Notice:
+- Verbose retry loops everywhere
+- When refund (compensation) is needed
+- **"CRITICAL"** when refund also fails = money lost!
+
+**Discussion:** What's wrong with this approach?
+
+---
+
+## Exercise 1-3: Implement Activities (20 min)
+
+Open `TransferActivities.cs`. Implement the three `[Activity]` methods:
+
+```csharp
+[Activity]
+public async Task DebitAccountAsync(string accountId, decimal amount)
+{
+    var logger = ActivityExecutionContext.Current.Logger;
+    logger.LogInformation("Debiting ${Amount} from {AccountId}", amount, accountId);
+
+    await _client.DebitAsync(accountId, amount);
+
+    logger.LogInformation("✓ Debit complete");
+}
+```
+
+Do the same for `CreditAccountAsync` and `RefundAccountAsync`.
+
+**Key insight:** No retry logic! Temporal retries automatically using `WalletOptions`.
+
+---
+
+## Exercise 4: Implement the Workflow (25 min)
+
+Open `TransferWorkflow.cs`. Complete the `RunAsync` method:
+
+```csharp
+[WorkflowRun]
+public async Task<TransferOutput> RunAsync(TransferInput input)
+{
+    bool debitCompleted = false;
+
+    try
+    {
+        // Step 1: Debit
+        await Workflow.ExecuteActivityAsync(
+            (TransferActivities act) => act.DebitAccountAsync(input.FromAccount, input.Amount),
+            TransferActivities.WalletOptions);
+        debitCompleted = true;
+
+        // Step 2: Credit
+        await Workflow.ExecuteActivityAsync(
+            (TransferActivities act) => act.CreditAccountAsync(input.ToAccount, input.Amount),
+            TransferActivities.WalletOptions);
+
+        return new TransferOutput(true, "Transfer complete!");
+    }
+    catch (Exception ex)
+    {
+        // COMPENSATION: If debit worked but credit failed, refund!
+        if (debitCompleted)
+        {
+            await Workflow.ExecuteActivityAsync(
+                (TransferActivities act) => act.RefundAccountAsync(input.FromAccount, input.Amount),
+                TransferActivities.WalletOptions);
+        }
+        return new TransferOutput(false, $"Failed: {ex.Message}");
+    }
+}
+```
+
+---
+
+## Exercise 5: Wire Up the Worker (15 min)
+
+Open `Program.cs`. Complete `RunTemporalTransfer()`:
+
+```csharp
+// Connect to Temporal
+var temporalClient = await TemporalClient.ConnectAsync(new("localhost:7233"));
+
+// Create worker with our activities and workflow
+using var worker = new TemporalWorker(
+    temporalClient,
+    new TemporalWorkerOptions("money-transfer-queue")
+        .AddActivity(new TransferActivities(client))
+        .AddWorkflow<TransferWorkflow>());
+
+// Run worker and execute workflow
+await worker.ExecuteAsync(async () =>
+{
+    var result = await temporalClient.ExecuteWorkflowAsync(
+        (TransferWorkflow wf) => wf.RunAsync(new TransferInput("alice", "bob", 100)),
+        new(id: $"transfer-{Guid.NewGuid():N}", taskQueue: "money-transfer-queue"));
+
+    Console.WriteLine($"Result: {result.Success} - {result.Message}");
+});
+```
+
+---
+
+## Test It! (10 min)
+
+```bash
+# Reset accounts
+dotnet run -- --setup
+
+# Run your Temporal workflow
+dotnet run
+```
+
+Open http://localhost:8233 and watch:
+- Workflow executing
+- Activity retries when the flaky service fails
+- Complete history of what happened
+
+### Experiments:
+1. Kill the worker mid-transfer (`Ctrl+C`), restart it - watch it resume!
+2. Increase failure rate: `FAILURE_RATE=0.5 ./run.sh` in Terminal 2
+3. Look at workflow history - every retry is recorded
+
+**Stuck?** Check `hands-on/exercise-solution/` for complete code.
+
+---
+
+# ☕ BREAK (10 min)
+
+---
+
+# PART 2: DEMO - FAILED CLAIMS WORKFLOW (85 min)
+
+Now let's see Temporal patterns at production scale: **100K pharmacy claims/day**.
+
+---
+
+## The Real Problem (10 min)
 
 ### Branch: `pre-temporal`
-
 ```bash
 git checkout pre-temporal
 ./run.sh
 ```
 
-**Key files to review:**
-- `src/WorkflowOrchestrator.cs` - Manual lock/unlock logic
-- `src/WorkflowRepository.cs` - Database operations
+**The lock/unlock problem:**
+- Lock order → Process → Unlock order
+- If crash mid-processing → Order locked forever
+- At 100K/day, even 0.1% failures = 100 stuck orders daily
 
-**Discussion points:**
-
-1. **The Lock Problem**
-   - What happens if the process crashes between lock and unlock?
-   - The order stays locked forever → manual intervention required
-   - At 100K claims/day, even 0.1% failure = 100 stuck orders daily
-
-2. **No Visibility**
-   - Where is processing stuck?
-   - Which step failed?
-   - How long has it been running?
-
-3. **Retry Complexity**
-   - Each external call needs try/catch
-   - Exponential backoff logic repeated everywhere
-   - Different timeout/retry needs per operation
-
-**Live demo:** Kill the process mid-execution (`Ctrl+C`), show the locked order in the database:
+**Live demo:** Kill mid-execution, check the database:
 ```bash
-sqlite3 src/pharmacy_workflow.db "SELECT order_id, status, locked_at FROM orders WHERE status = 'locked';"
+sqlite3 src/pharmacy_workflow.db "SELECT order_id, status FROM orders WHERE status = 'locked';"
 ```
 
 ---
 
-## Part 2: Data Models (20 min)
+## Building the Solution: Step by Step
 
-### Branch: `step-1-models`
+### Step 1: Data Models (10 min)
 
 ```bash
 git checkout step-1-models
 ```
 
-**Key files:**
-- `src/model/FailedClaimInput.cs` - Input data structure
-- `src/model/ValidationResult.cs` - Check results + summary
-- `src/model/WorkflowResult.cs` - Final outcome
+**Key files:** `src/model/FailedClaimInput.cs`, `ValidationResult.cs`, `WorkflowResult.cs`
 
-**Discussion points:**
-
-1. **JSON Serialization**
-   - Temporal serializes all data as JSON by default
-   - Similar to Python's `@dataclass` with JSON support
-   - Records with `{ get; init; }` work perfectly
-
-2. **Design for Workflow History**
-   - Every input/output is recorded in history
-   - Keep payloads reasonably sized
-   - Think about what needs to survive replay
+- JSON serialization by default (like Python `@dataclass`)
+- Records with `{ get; init; }` work perfectly
+- Everything in workflow history is serialized
 
 ---
 
-## Part 3: Activities (30 min)
-
-### Branch: `step-2-activities`
+### Step 2: Activities (15 min)
 
 ```bash
 git checkout step-2-activities
 ```
 
-**Key files:**
-- `src/FailedClaimsValidator.cs` - Core validation logic (10 checks)
-- `src/FailedClaimsActivities.cs` - Temporal activity wrappers
+**Key files:** `src/FailedClaimsActivities.cs`, `src/FailedClaimsValidator.cs`
 
-**Discussion points:**
+10 validation checks, each as an activity:
+- ValidatePatientAddress
+- ValidateInsuranceCoverage
+- ValidateRefillEligibility
+- ... etc.
 
-1. **What is an Activity?**
-   - Unit of work that can fail and be retried
-   - Runs outside the workflow (not replayed)
-   - Can have its own timeout and retry policy
-
-2. **Activity Options**
-   ```csharp
-   public static readonly ActivityOptions LockOptions = new()
-   {
-       StartToCloseTimeout = TimeSpan.FromSeconds(30),
-       RetryPolicy = new()
-       {
-           InitialInterval = TimeSpan.FromMilliseconds(500),
-           MaximumInterval = TimeSpan.FromSeconds(5),
-           BackoffCoefficient = 2,
-           MaximumAttempts = 10
-       }
-   };
-   ```
-
-3. **The Unlock Activity - Key Insight**
-   ```csharp
-   public static readonly ActivityOptions UnlockOptions = new()
-   {
-       // No MaximumAttempts = retry forever until success
-       // This is safe because Temporal guarantees the finally block runs
-   };
-   ```
-
-**Note:** This branch passes full `FailedClaimInput` to each activity. Look at the activity signatures:
+**The Unlock Activity - Key Insight:**
 ```csharp
-public async Task<ValidationResult> ValidatePatientAddressAsync(FailedClaimInput input)
+public static readonly ActivityOptions UnlockOptions = new()
+{
+    RetryPolicy = new()
+    {
+        // No MaximumAttempts = retry FOREVER
+        // Safe because Temporal guarantees finally blocks run
+    }
+};
 ```
 
 ---
 
-## Part 4: Claim Check Pattern (30 min)
-
-### Branch: `step-3-claim-check`
+### Step 3: Claim Check Pattern (15 min)
 
 ```bash
 git checkout step-3-claim-check
 ```
 
-**Key changes:**
-- `src/WorkflowDatabase.cs` - Adds `claim_data_json` column
-- `src/WorkflowRepository.cs` - Adds `StoreClaimDataAsync` / `GetClaimDataAsync`
-- `src/FailedClaimsActivities.cs` - Activities now take `orderId` only
+**Problem at scale:**
+- 100K claims × 10 activities × 2KB = 2GB of duplicated data in history
 
-**Discussion points:**
+**Solution:** Store data once, pass only IDs:
+```csharp
+// Before: Every activity gets full input
+ValidatePatientAddressAsync(FailedClaimInput input)
 
-1. **The Problem at Scale**
-   - 100K claims/day × 10 activities × ~2KB input = 2GB of duplicated data in history
-   - Workflow history has size limits
-   - Replay time increases with history size
-
-2. **The Solution: Claim Check Pattern**
-   ```
-   Workflow Start
-        │
-        ▼
-   ┌─────────────────┐
-   │ StoreClaimData  │  ← Store full input ONCE
-   │   (activity)    │
-   └────────┬────────┘
-            │ returns: orderId
-            ▼
-   ┌─────────────────┐
-   │ ValidateAddress │  ← Pass only orderId
-   │   (activity)    │     Activity fetches data internally
-   └────────┬────────┘
-            │
-            ▼
-        ... etc
-   ```
-
-3. **Compare the signatures:**
-
-   **Before (step-2):**
-   ```csharp
-   public async Task<ValidationResult> ValidatePatientAddressAsync(FailedClaimInput input)
-   ```
-
-   **After (step-3):**
-   ```csharp
-   public async Task<ValidationResult> ValidatePatientAddressAsync(string orderId)
-   {
-       var input = await _repository.GetClaimDataAsync(orderId);
-       // ...
-   }
-   ```
+// After: Store once, fetch in activity
+ValidatePatientAddressAsync(string orderId)
+{
+    var input = await _repository.GetClaimDataAsync(orderId);
+    // ...
+}
+```
 
 ---
 
-## Part 5: The Workflow (45 min)
-
-### Branch: `step-4-workflow`
+### Step 4: The Workflow (20 min)
 
 ```bash
 git checkout step-4-workflow
 ./run.sh
 ```
 
-**Key files:**
-- `src/FailedClaimsWorkflow.cs` - The complete Temporal workflow
-- `src/Program.cs` - Worker setup and workflow starter
+**Critical Insight - Timeout Handling:**
 
-**Discussion points:**
-
-### 1. Timeout Handling - The Critical Insight
-
-**DON'T use `WorkflowExecutionTimeout`:**
+❌ **DON'T** use `WorkflowExecutionTimeout`:
 ```csharp
-// This is like "kill -9" - no cleanup, no finally block!
-WorkflowExecutionTimeout = TimeSpan.FromMinutes(5)  // BAD
+// This is like "kill -9" - no cleanup!
+WorkflowExecutionTimeout = TimeSpan.FromMinutes(5)
 ```
 
-**DO use timer + cancellation scope:**
+✅ **DO** use timer + cancellation scope:
 ```csharp
-using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(
-    Workflow.CancellationToken);
-
-var timeoutTask = Workflow.DelayAsync(workflowTimeout, timeoutCts.Token);
-var validationTask = RunAllValidationsAsync(input.OrderId, timeoutCts.Token);
+var timeoutTask = Workflow.DelayAsync(workflowTimeout);
+var validationTask = RunAllValidationsAsync(orderId);
 
 var completedTask = await Task.WhenAny(validationTask, timeoutTask);
 
 if (completedTask == timeoutTask)
 {
-    // Timeout! Cancel validations, but finally block STILL RUNS
-    timeoutCts.Cancel();
+    // Cancel validations, but finally block STILL RUNS
 }
 ```
 
-### 2. Guaranteed Finally Block
-
+**Guaranteed Finally Block:**
 ```csharp
-try
-{
+try {
     // Lock, validate, save results...
 }
-finally
-{
-    // THIS ALWAYS RUNS - even after:
-    // - Worker crash
-    // - Server restart
-    // - Timeout
-    // - Cancellation
-
-    await Workflow.ExecuteActivityAsync(
-        (FailedClaimsActivities act) => act.UnlockOrderAsync(orderId, finalStatus),
-        FailedClaimsActivities.UnlockOptions);
+finally {
+    // THIS ALWAYS RUNS - crash, timeout, whatever
+    await UnlockOrderAsync(orderId, finalStatus);
 }
 ```
 
-**Live demo:**
-1. Start a workflow
-2. Kill the worker mid-execution (`Ctrl+C`)
-3. Show workflow is "Running" in Temporal UI
+---
+
+## Live Demo: Crash Recovery (15 min)
+
+1. Start the workflow: `./run.sh`
+2. Kill the worker mid-execution: `Ctrl+C`
+3. Check Temporal UI - workflow is "Running"
 4. Restart the worker
 5. Watch it resume and complete (including unlock!)
 
-### 3. Workflow Query
-
-```csharp
-[WorkflowQuery]
-public string GetStatus() => _currentStatus;
-```
-
-Query from CLI:
-```bash
-temporal workflow query \
-  --workflow-id "failed-claim-ORD-12345" \
-  --type GetStatus
-```
+**This is the magic.** No stuck locks. Ever.
 
 ---
 
-## Part 6: Compare Pre-Temporal vs Temporal (15 min)
+## Comparison Summary
 
-### Run both modes:
-
-```bash
-# Temporal mode (default)
-./run.sh
-
-# Pre-temporal mode
-./run.sh --pre-temporal
-```
-
-**Side-by-side comparison:**
-
-| Aspect | Pre-Temporal | Temporal |
-|--------|--------------|----------|
-| Crash mid-execution | Order locked forever | Workflow resumes, finally runs |
-| Visibility | Check logs, database | Temporal UI shows every step |
-| Retry logic | Manual try/catch everywhere | Declarative retry policies |
-| Timeout handling | Process-level timeout | Graceful cancellation scope |
-| History/audit | Build it yourself | Built-in event history |
-
----
-
-## Part 7: Hands-On Exercise (30 min)
-
-### Option A: Add a New Validation Check
-
-1. Add a method to `FailedClaimsValidator.cs`
-2. Add an activity to `FailedClaimsActivities.cs`
-3. Call it from `FailedClaimsWorkflow.cs`
-
-### Option B: Implement Conditional Logic
-
-Modify the workflow to:
-- Skip controlled substance check for non-controlled drugs
-- Add a "fast path" for claims under $100
-
-### Option C: Add a Signal Handler
-
-Allow external systems to cancel a workflow:
-```csharp
-[WorkflowSignal]
-public async Task CancelValidationAsync(string reason)
-{
-    _cancellationRequested = true;
-    _cancellationReason = reason;
-}
-```
+| Aspect | Before Temporal | With Temporal |
+|--------|-----------------|---------------|
+| Crash mid-execution | Locked forever | Auto-resumes |
+| Visibility | Check logs/DB | Full UI + history |
+| Retry logic | Manual try/catch | Declarative policy |
+| Timeout | Process killed | Graceful + cleanup |
+| Audit trail | Build it yourself | Built-in |
 
 ---
 
 ## Quick Reference
 
+### Commands
+```bash
+./run.sh                    # Run Temporal workflow
+./run.sh --pre-temporal     # Run old version (for comparison)
+temporal server start-dev   # Start Temporal (keep running)
+```
+
 ### Branch Progression
 ```
-pre-temporal      → The problem (manual lock/unlock)
-    │
-step-1-models     → Add data models
-    │
-step-2-activities → Add activities (full input)
-    │
-step-3-claim-check→ Optimize with claim check pattern
-    │
-step-4-workflow   → Add workflow + Program.cs
-    │
-main              → Complete solution
-```
-
-### Essential Commands
-```bash
-# Switch branches (db auto-cleaned by run.sh)
-git checkout <branch-name>
-
-# Run the workflow
-./run.sh
-
-# Run pre-temporal comparison
-./run.sh --pre-temporal
-
-# Start Temporal dev server
-temporal server start-dev
-
-# Temporal UI
-open http://localhost:8233
-
-# Query workflow status
-temporal workflow query --workflow-id "failed-claim-ORD-12345" --type GetStatus
-
-# List running workflows
-temporal workflow list
-
-# Check locked orders in database
-sqlite3 src/pharmacy_workflow.db "SELECT * FROM orders WHERE status = 'locked';"
+pre-temporal       → The problem
+step-1-models      → Data structures
+step-2-activities  → Activity wrappers
+step-3-claim-check → Scale optimization
+step-4-workflow    → Complete workflow
+main               → Everything
 ```
 
 ---
 
 ## Key Takeaways
 
-1. **Temporal guarantees finally blocks run** - even across crashes and restarts
-
-2. **Use timer + cancellation scope for timeouts** - `WorkflowExecutionTimeout` is like `kill -9`
-
-3. **Claim check pattern for scale** - store data once, pass IDs to activities
-
-4. **Activities are your retry boundary** - each can have its own timeout/retry policy
-
-5. **Workflows are deterministic** - no I/O, no random, no wall-clock time in workflow code
+1. **Finally blocks are guaranteed** - even across crashes
+2. **Timer + cancellation scope for timeouts** - not WorkflowExecutionTimeout
+3. **Claim check pattern at scale** - store once, pass IDs
+4. **Activities are retry boundaries** - each has its own policy
+5. **Workflows must be deterministic** - no I/O, no random, no wall-clock
 
 ---
 
 ## Resources
 
-- [Temporal .NET SDK Docs](https://docs.temporal.io/develop/dotnet)
-- [Workflow Timeouts Explained](https://docs.temporal.io/encyclopedia/workflow-timeouts)
-- [Activity Retry Policies](https://docs.temporal.io/develop/dotnet/failure-detection)
+- [Temporal .NET SDK](https://docs.temporal.io/develop/dotnet)
+- [Workflow Timeouts](https://docs.temporal.io/encyclopedia/workflow-timeouts)
+- [Activity Retries](https://docs.temporal.io/develop/dotnet/failure-detection)
