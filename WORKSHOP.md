@@ -26,15 +26,33 @@ git clone <repo-url>
 cd pharmacy-workflow
 ```
 
+### Start Temporal Dev Server:
+```bash
+temporal server start-dev
+```
+Leave running. UI: http://localhost:8233
+
 ---
 
-# DEMO - FAILED CLAIMS WORKFLOW (45 min)
+## Branch Progression
 
-Let's see Temporal patterns at production scale.
+```
+pre-temporal              → Naive sequential code (shows the problems)
+    │
+step-1-stubbed-workflow   → Temporal workflow with stubbed activities
+    │
+step-2-full-activities    → Real activity implementations
+    │
+final-temporal            → Complete solution
+```
 
 ---
 
-## The Real Problem
+# DEMO - PHARMACY ORDER WORKFLOW (45 min)
+
+---
+
+## The Problem: Naive Sequential Code
 
 ### Branch: `pre-temporal`
 ```bash
@@ -42,52 +60,72 @@ git checkout pre-temporal
 ./run.sh
 ```
 
-**The lock/unlock problem:**
-- Lock order → Process → Unlock order
-- If crash mid-processing → Order locked forever
+This is a simple 5-step order processor:
+1. **Lock** the order
+2. **Validate** the order
+3. **Get approval** (human-in-the-loop)
+4. **Fulfill** the order
+5. **Unlock** the order
 
-**Live demo:** Kill mid-execution, check the database:
+**The problems:**
+- If crash after locking → order stays locked forever
+- No retries → any failure stops everything
+- No compensation → if fulfillment fails after approval, inconsistent state
+- Blocking HITL → can't resume after restart
+
+**Live demo:** Kill mid-execution (`Ctrl+C`), then check:
 ```bash
-sqlite3 src/pharmacy_workflow.db "SELECT order_id, status FROM orders WHERE status = 'locked';"
+./run.sh
+# See the locked order that's now stuck
 ```
 
-### The Workflow, implemented
+---
 
+## The Solution: Temporal Workflow
+
+### Branch: `final-temporal`
 ```bash
-git checkout step-4-workflow
+git checkout final-temporal
 ./run.sh
 ```
 
-**Critical Insight - Timeout Handling:**
+Same 5 steps, but now with Temporal:
+- **Guaranteed unlock** via finally block
+- **Automatic retries** via activity retry policies
+- **Compensation** if fulfillment fails
+- **Resumable** after crashes
 
-❌ **DON'T** use `WorkflowExecutionTimeout`:
+**Key code - Guaranteed Finally Block:**
 ```csharp
-// This is like "kill -9" - no cleanup!
-WorkflowExecutionTimeout = TimeSpan.FromMinutes(5)
-```
-
-✅ **DO** use timer + cancellation scope:
-```csharp
-var timeoutTask = Workflow.DelayAsync(workflowTimeout);
-var validationTask = RunAllValidationsAsync(orderId);
-
-var completedTask = await Task.WhenAny(validationTask, timeoutTask);
-
-if (completedTask == timeoutTask)
+try
 {
-    // Cancel validations, but finally block STILL RUNS
+    // Lock, validate, approve, fulfill...
+}
+finally
+{
+    // THIS ALWAYS RUNS - even after crashes
+    if (locked)
+    {
+        await Workflow.ExecuteActivityAsync(
+            (OrderActivities a) => a.UnlockOrderAsync(orderId, finalStatus),
+            OrderActivities.UnlockOptions);
+    }
 }
 ```
 
-**Guaranteed Finally Block:**
+**Key code - Retry Policy:**
 ```csharp
-try {
-    // Lock, validate, save results...
-}
-finally {
-    // THIS ALWAYS RUNS - crash, timeout, whatever
-    await UnlockOrderAsync(orderId, finalStatus);
-}
+public static readonly ActivityOptions DefaultOptions = new()
+{
+    StartToCloseTimeout = TimeSpan.FromSeconds(30),
+    RetryPolicy = new()
+    {
+        InitialInterval = TimeSpan.FromSeconds(1),
+        MaximumInterval = TimeSpan.FromSeconds(10),
+        BackoffCoefficient = 2,
+        MaximumAttempts = 5
+    }
+};
 ```
 
 ---
@@ -96,8 +134,8 @@ finally {
 
 1. Start the workflow: `./run.sh`
 2. Kill the worker mid-execution: `Ctrl+C`
-3. Check Temporal UI - workflow is "Running"
-4. Restart the worker
+3. Check Temporal UI - workflow is "Running" (http://localhost:8233)
+4. Restart the worker: `./run.sh`
 5. Watch it resume and complete (including unlock!)
 
 **This is the magic.** No stuck locks. Ever.
@@ -106,12 +144,12 @@ finally {
 
 ## Comparison Summary
 
-| Aspect | Before Temporal | With Temporal |
-|--------|-----------------|---------------|
+| Aspect | pre-temporal | final-temporal |
+|--------|--------------|----------------|
 | Crash mid-execution | Locked forever | Auto-resumes |
-| Visibility | Check logs/DB | Full UI + history |
-| Retry logic | Manual try/catch | Declarative policy |
-| Timeout | Process killed | Graceful + cleanup |
+| Visibility | Console logs only | Full UI + history |
+| Retry logic | None | Declarative policy |
+| Compensation | Manual (often forgotten) | Structured in workflow |
 | Audit trail | Build it yourself | Built-in |
 
 ---
@@ -136,11 +174,8 @@ You're building a money transfer system. To transfer $100 from Alice to Bob:
 
 ## Setup
 
-### Terminal 1: Start Temporal
-```bash
-temporal server start-dev
-```
-Leave running. UI: http://localhost:8233
+### Terminal 1: Temporal (already running from demo)
+UI: http://localhost:8233
 
 ### Terminal 2: Start the Flaky Bank Service
 ```bash
@@ -259,8 +294,8 @@ Open http://localhost:8233 and watch:
 ## Key Takeaways
 
 1. **Finally blocks are guaranteed** - even across crashes
-2. **Timer + cancellation scope for timeouts** - not WorkflowExecutionTimeout
-3. **Activities are retry boundaries** - each has its own policy
+2. **Activities are retry boundaries** - each has its own policy
+3. **Compensation is explicit** - not an afterthought
 4. **Workflows must be deterministic** - no I/O, no random, no wall-clock
 
 ---
