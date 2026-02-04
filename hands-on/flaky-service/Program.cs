@@ -27,16 +27,16 @@ var random = new Random();
 
 Console.WriteLine($@"
 ╔══════════════════════════════════════════════════════════════╗
-║           🎰 FLAKY WALLET SERVICE 🎰                         ║
+║           🎰 FLAKY WALLET SERVICE 🎰                          ║
 ║                                                              ║
-║  Failure Rate: {failureRate * 100,5:F1}%                                       ║
+║  Failure Rate: {failureRate * 100,5:F1}%                     ║
 ║  Set FAILURE_RATE env var to change (0.0 - 1.0)              ║
 ║                                                              ║
 ║  Endpoints:                                                  ║
 ║    POST /accounts              - Create account              ║
-║    GET  /accounts/{{id}}         - Get balance                ║
-║    POST /accounts/{{id}}/credit  - Add money (can fail!)      ║
-║    POST /accounts/{{id}}/debit   - Remove money (can fail!)   ║
+║    GET  /accounts/{{id}}         - Get balance               ║
+║    POST /accounts/{{id}}/credit  - Add money (can fail!)     ║
+║    POST /accounts/{{id}}/debit   - Remove money (can fail!)  ║
 ║    POST /reset                 - Clear all data              ║
 ╚══════════════════════════════════════════════════════════════╝
 ");
