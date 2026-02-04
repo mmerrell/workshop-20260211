@@ -21,7 +21,7 @@
 
 ### Everyone Needs:
 ```bash
-# .NET 9 or later
+# .NET 10 or later
 dotnet --version
 
 # Temporal CLI
