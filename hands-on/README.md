@@ -28,7 +28,6 @@ Leave this running. UI at http://localhost:8233
 ### Terminal 2: Start the Flaky Wallet Service
 ```bash
 cd hands-on/flaky-service
-pip install -r requirements.txt
 ./run.sh
 ```
 Leave this running on port 5050.

@@ -21,11 +21,8 @@
 
 ### Everyone Needs:
 ```bash
-# .NET 9 or 10
+# .NET 9 or later
 dotnet --version
-
-# Python 3.8+ (for the flaky service)
-python --version
 
 # Temporal CLI
 brew install temporal  # macOS
@@ -65,7 +62,6 @@ Leave running. UI: http://localhost:8233
 ### Terminal 2: Start the Flaky Bank Service
 ```bash
 cd hands-on/flaky-service
-pip install -r requirements.txt
 ./run.sh
 ```
 Leave running on port 5050.
